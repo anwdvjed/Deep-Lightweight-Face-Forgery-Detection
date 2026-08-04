@@ -1,119 +1,228 @@
-import mindspore as ms
-import mindspore.nn as nn
-import mindspore.ops as ops
-import numpy as np
-import mindspore
-from mindspore import Tensor
+import torch
+import torch.nn as nn
 
-# 自定义伪影感知模块（非QKV注意力）
-class ArtifactInteractionBlock(nn.Cell):
-    def __init__(self, channels):
-        super(ArtifactInteractionBlock, self).__init__()
-        self.local_conv = nn.Conv1d(1, 1, kernel_size=3, padding=1, pad_mode='pad', has_bias=False)
+
+# Custom artifact-aware interaction module (non-QKV attention)
+class ArtifactInteractionBlock(nn.Module):
+    def __init__(self, channels: int):
+        super().__init__()
+
+        # Extract local relationships between adjacent channel features
+        self.local_conv = nn.Conv1d(
+            in_channels=1,
+            out_channels=1,
+            kernel_size=3,
+            padding=1,
+            bias=False,
+        )
         self.local_bn = nn.BatchNorm1d(1)
-        self.non_local_fc = nn.Dense(channels, channels)
-        self.relu = nn.ReLU()
-        self.scale = ms.Tensor(0.1, ms.float32)
 
-    def construct(self, x):
-        x_reshape = x.expand_dims(1)  # [B, 1, C]
+        # Model global interactions between channel features
+        self.non_local_fc = nn.Linear(channels, channels)
+
+        self.relu = nn.ReLU(inplace=True)
+
+        # A fixed residual scaling factor that is not trainable
+        self.register_buffer("scale", torch.tensor(0.1, dtype=torch.float32))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x shape: [B, C]
+        x_reshape = x.unsqueeze(1)  # [B, 1, C]
+
         local_feat = self.local_conv(x_reshape)
         local_feat = self.local_bn(local_feat)
-        local_feat = self.relu(local_feat).squeeze(1)  # [B, C]
+        local_feat = self.relu(local_feat)
+        local_feat = local_feat.squeeze(1)  # [B, C]
+
         non_local_feat = self.non_local_fc(x)  # [B, C]
+
         out = x + self.scale * (local_feat + non_local_feat)
         return out
 
 
-# 改造的 SEBlock（中间插入 ArtifactInteractionBlock）
-class SEBlock(nn.Cell):
-    def __init__(self, channel, reduction=16):
-        super(SEBlock, self).__init__()
-        self.avg_pool = ops.ReduceMean(keep_dims=True)
-        self.fc1 = nn.Dense(channel, channel // reduction)
-        self.relu = nn.ReLU()
-        self.artifact = ArtifactInteractionBlock(channel // reduction)
-        self.fc2 = nn.Dense(channel // reduction, channel)
+# Modified SE block with an ArtifactInteractionBlock
+class SEBlock(nn.Module):
+    def __init__(self, channel: int, reduction: int = 16):
+        super().__init__()
+
+        hidden_channel = max(1, channel // reduction)
+
+        self.avg_pool = nn.AdaptiveAvgPool2d((1, 1))
+        self.fc1 = nn.Linear(channel, hidden_channel)
+        self.relu = nn.ReLU(inplace=True)
+
+        self.artifact = ArtifactInteractionBlock(hidden_channel)
+
+        self.fc2 = nn.Linear(hidden_channel, channel)
         self.sigmoid = nn.Sigmoid()
 
-    def construct(self, x):
-        b, c, _, _ = x.shape
-        y = self.avg_pool(x, (2, 3)).view(b, c)     # [B, C]
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        batch_size, channels, _, _ = x.shape
+
+        # Global average pooling
+        y = self.avg_pool(x).view(batch_size, channels)  # [B, C]
+
         y = self.fc1(y)
         y = self.relu(y)
         y = self.artifact(y)
         y = self.fc2(y)
-        y = self.sigmoid(y).view(b, c, 1, 1)
+
+        # Generate channel-wise attention weights
+        y = self.sigmoid(y).view(batch_size, channels, 1, 1)
+
         return x * y
 
 
-# 辅助函数：通道对齐
-def _make_divisible(ch, divisor=8, min_ch=None):
-    if min_ch is None:
-        min_ch = divisor
-    new_ch = max(min_ch, int(ch + divisor / 2) // divisor * divisor)
-    if new_ch < 0.9 * ch:
-        new_ch += divisor
-    return new_ch
+# Adjust the channel count so that it is divisible by the specified divisor
+def make_divisible(
+    channels: float,
+    divisor: int = 8,
+    min_channels: int | None = None,
+) -> int:
+    if min_channels is None:
+        min_channels = divisor
+
+    new_channels = max(
+        min_channels,
+        int(channels + divisor / 2) // divisor * divisor,
+    )
+
+    # Prevent the rounded channel count from decreasing by more than 10%
+    if new_channels < 0.9 * channels:
+        new_channels += divisor
+
+    return int(new_channels)
 
 
-# 辅助函数：标准卷积 + BN + LeakyReLU
-def conv_bn(inp, oup, stride=1, leaky=0.1):
-    return nn.SequentialCell([
-        nn.Conv2d(inp, oup, kernel_size=3, stride=stride, pad_mode='same', has_bias=False),
-        nn.BatchNorm2d(oup),
-        nn.LeakyReLU(alpha=leaky)
-    ])
+# Standard convolution followed by BatchNorm and LeakyReLU
+def conv_bn(
+    in_channels: int,
+    out_channels: int,
+    stride: int = 1,
+    leaky: float = 0.1,
+) -> nn.Sequential:
+    return nn.Sequential(
+        nn.Conv2d(
+            in_channels,
+            out_channels,
+            kernel_size=3,
+            stride=stride,
+            padding=1,
+            bias=False,
+        ),
+        nn.BatchNorm2d(out_channels),
+        nn.LeakyReLU(negative_slope=leaky, inplace=True),
+    )
 
 
-# 辅助函数：Depthwise Separable 卷积
-def conv_dw(inp, oup, stride=1, leaky=0.1):
-    return nn.SequentialCell([
-        nn.Conv2d(inp, inp, kernel_size=3, stride=stride, pad_mode='same', group=inp, has_bias=False),
-        nn.BatchNorm2d(inp),
-        nn.LeakyReLU(alpha=leaky),
-        nn.Conv2d(inp, oup, kernel_size=1, stride=1, pad_mode='valid', has_bias=False),
-        nn.BatchNorm2d(oup),
-        nn.LeakyReLU(alpha=leaky),
-    ])
+# Depthwise separable convolution
+def conv_dw(
+    in_channels: int,
+    out_channels: int,
+    stride: int = 1,
+    leaky: float = 0.1,
+) -> nn.Sequential:
+    return nn.Sequential(
+        # Depthwise convolution
+        nn.Conv2d(
+            in_channels,
+            in_channels,
+            kernel_size=3,
+            stride=stride,
+            padding=1,
+            groups=in_channels,
+            bias=False,
+        ),
+        nn.BatchNorm2d(in_channels),
+        nn.LeakyReLU(negative_slope=leaky, inplace=True),
+
+        # Pointwise convolution
+        nn.Conv2d(
+            in_channels,
+            out_channels,
+            kernel_size=1,
+            stride=1,
+            padding=0,
+            bias=False,
+        ),
+        nn.BatchNorm2d(out_channels),
+        nn.LeakyReLU(negative_slope=leaky, inplace=True),
+    )
 
 
-# 主干网络：轻量化残差网络 + SEBlock（内嵌 Artifact 模块）
-class ResidualNN(nn.Cell):
-    def __init__(self, alpha=1.0, round_nearest=8):
-        super(ResidualNN, self).__init__()
-        conv1_out = _make_divisible(32 * alpha, round_nearest)
-        self.conv1 = conv_bn(3, conv1_out, stride=2)
+# Lightweight residual-style backbone with artifact-aware SE blocks
+class ResidualNN(nn.Module):
+    def __init__(
+        self,
+        alpha: float = 1.0,
+        round_nearest: int = 8,
+    ):
+        super().__init__()
+
+        conv1_out = make_divisible(32 * alpha, round_nearest)
+
+        self.conv1 = conv_bn(
+            in_channels=3,
+            out_channels=conv1_out,
+            stride=2,
+        )
         self.se1 = SEBlock(conv1_out)
 
+        channel_64 = make_divisible(64 * alpha, round_nearest)
+        channel_128 = make_divisible(128 * alpha, round_nearest)
+        channel_256 = make_divisible(256 * alpha, round_nearest)
+
         stage_channels = [
-            (conv1_out, _make_divisible(64 * alpha, round_nearest)),
-            (_make_divisible(64 * alpha, round_nearest), _make_divisible(128 * alpha, round_nearest)),
-            (_make_divisible(128 * alpha, round_nearest), _make_divisible(128 * alpha, round_nearest)),
-            (_make_divisible(128 * alpha, round_nearest), _make_divisible(256 * alpha, round_nearest)),
-            (_make_divisible(256 * alpha, round_nearest), _make_divisible(256 * alpha, round_nearest)),
+            (conv1_out, channel_64),
+            (channel_64, channel_128),
+            (channel_128, channel_128),
+            (channel_128, channel_256),
+            (channel_256, channel_256),
         ]
 
-        self.stage1 = nn.SequentialCell()
-        for i, (inp, oup) in enumerate(stage_channels):
-            stride = 2 if i in [1, 3] else 1  # downsample at 2nd and 4th block
-            self.stage1.append(conv_dw(inp, oup, stride=stride))
+        stage_layers = []
 
-        self.se2 = SEBlock(_make_divisible(256 * alpha, round_nearest))
+        for index, (in_channels, out_channels) in enumerate(stage_channels):
+            # Downsample in the second and fourth blocks
+            stride = 2 if index in (1, 3) else 1
+
+            stage_layers.append(
+                conv_dw(
+                    in_channels=in_channels,
+                    out_channels=out_channels,
+                    stride=stride,
+                )
+            )
+
+        self.stage1 = nn.Sequential(*stage_layers)
+
+        self.se2 = SEBlock(channel_256)
         self.avg_pool = nn.AdaptiveAvgPool2d((1, 1))
-        self.flatten = nn.Flatten()
-        self.fc = nn.Dense(_make_divisible(256 * alpha, round_nearest), 1)
+        self.flatten = nn.Flatten(start_dim=1)
+        self.fc = nn.Linear(channel_256, 1)
         self.sigmoid = nn.Sigmoid()
 
-    def construct(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.conv1(x)
         x = self.se1(x)
+
         x = self.stage1(x)
         x = self.se2(x)
+
         x = self.avg_pool(x)
         x = self.flatten(x)
         x = self.fc(x)
+
         return self.sigmoid(x)
-    
 
 
+if __name__ == "__main__":
+    model = ResidualNN(alpha=1.0)
+
+    # Example input: batch size 4, RGB image, resolution 224 × 224
+    inputs = torch.randn(4, 3, 224, 224)
+    outputs = model(inputs)
+
+    print(model)
+    print("Input shape:", inputs.shape)
+    print("Output shape:", outputs.shape)
